@@ -14,7 +14,9 @@
 | `/api/pc?type=young` | 只返回青少年适应的横图 |
 | `/api/pc?json=1` | 返回 `{"url":"https://<加速域名>/uploads/xx.jpg"}` |
 | `/api/pe` / `/api/pe?type=young` / `/api/pe?json=1` | 随机竖图（同上） |
-| `/api/auto` / `/api/auto?json=1` | 在横图、竖图全量列表里随机 |
+| `/api/auto` | 按访问设备自适应：**电脑返回随机横图（`pc`）**，**手机返回随机竖图（`pe`）**，302 跳转 |
+| `/api/auto?device=pc\|pe` | 强制指定横图 / 竖图（不传时按 `Sec-CH-UA-Mobile` / User-Agent 自动判断；也支持 `desktop` / `mobile`） |
+| `/api/auto?type=young` / `/api/auto?json=1` | 自适应图库中的青少年适应图片 / 以 JSON 返回地址 |
 | `/api/info` | 返回源站配置、缓存策略与列表缓存状态 |
 | `/api/list` | 返回图库全部图片地址（预热/调试），支持 `?folder=pc\\|pe\\|auto`、`?format=txt` |
 | `/uploads/<文件名>.<后缀>` | 图片回源代理 + 边缘缓存 |
@@ -22,6 +24,8 @@
 行为与原站一致：
 
 - 带任意 `json` 查询参数时返回 JSON `{"url": "..."}`；否则返回 `302`，`Location` 为图片地址。
+- 随机接口响应统一带 `Cache-Control: no-store`，不会缓存 API 结果；每次请求都会重新随机选图。由于 Workers 每请求都会重建 Wasm 实例，随机种子取自 `crypto/rand`（Workers 的 `crypto.getRandomValues`）并混入请求唯一的 `CF-Ray`，因此不会出现「一直返回同一张图」。
+- `/api/auto` 按设备选择图库（电脑 → `pc`，手机 → `pe`），不再把横图和竖图混合随机，因此电脑端不会返回竖图；可用 `?device=pc` 或 `?device=pe` 强制指定。
 - 图库为空 → `404 no images available`；源站不可用且无可用缓存 → `502 upstream unavailable`；`?json=1` 时返回 `{"error":"upstream unavailable"}`。
 - 仅允许 `/uploads/<字母数字文件名>.<jpg|jpeg|png|gif|webp|avif|bmp>`；`/uploads/pending/` 待审目录与含 `/`、`\\` 的路径一律 `404`。
 - 源站若被 InfinityFree 的浏览器校验页（`slowAES.decrypt` + `__test` Cookie）拦截，会自动用 Go 的 `crypto/aes` 算出 Cookie 并重试；普通 HTML 错误页绝不会被当作 TXT 列表或图片缓存，也不会进入 `Location`。
@@ -135,7 +139,8 @@ npm test
 
 `app_test.go` 使用标准 `net/http` 起 mock 源站并直接调用 Go 处理器，覆盖：
 
-- 随机接口 302 / JSON / `type=young` / auto 合并，`PUBLIC_BASE` 覆盖
+- 随机接口 302 / JSON / `type=young` / `auto` 按设备选库（电脑横图、手机竖图、`device` 覆盖），`PUBLIC_BASE` 覆盖
+- 每次新建 app 实例模拟 Workers 新 Wasm 实例时，随机选图结果不会恒为同一张
 - `/api/list`（JSON 与 txt、去重）、`/api/info`
 - 图片代理：首次 MISS → 再次 HIT 且只回源一次、带查询参数复用同一缓存、HEAD 无响应体且不带 `Content-Length`（Cloudflare 运行时要求）、非法路径/待审目录 404、HTML 错误页 502 且不缓存、octet-stream 推断 MIME、源站 520 重试
 - slowAES 校验页识别与 Cookie 求解（`3c5b2bd82a6e6c7b5685664632a22650`）、TXT 返回 HTML 时 502 且不缓存

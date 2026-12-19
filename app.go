@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	cryptorand "crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -43,7 +44,78 @@ func newApp() *app {
 		store:   newStore(),
 		now:     time.Now,
 		cacheFn: newEdgeCache,
+		randX:   randomSeed(),
 	}
+}
+
+// randomSeed 生成随机状态初始值。
+// Workers 每个请求都会重新实例化 Wasm，固定从 0 开始会导致每次选到同一张图，
+// 因此优先使用 crypto/rand（Workers 中走 crypto.getRandomValues），失败时退回时间戳。
+func randomSeed() uint64 {
+	var b [8]byte
+	if _, err := cryptorand.Read(b[:]); err == nil {
+		x := uint64(b[0]) | uint64(b[1])<<8 | uint64(b[2])<<16 | uint64(b[3])<<24 |
+			uint64(b[4])<<32 | uint64(b[5])<<40 | uint64(b[6])<<48 | uint64(b[7])<<56
+		if x != 0 {
+			return x
+		}
+	}
+	x := uint64(time.Now().UnixNano()) ^ 0x9e3779b97f4a7c15
+	if x == 0 {
+		x = 0x6a09e667f3bcc909
+	}
+	return x
+}
+
+// seedFromRequest 把每个请求独有的信息混入随机状态（Cloudflare 会自动注入唯一的 CF-Ray），
+// 避免同一毫秒内并发的新实例得到相同选图结果。
+func (a *app) seedFromRequest(r *http.Request) {
+	entropy := r.Header.Get("CF-Ray")
+	if entropy == "" {
+		return
+	}
+	var x uint64 = 14695981039346656037
+	for i := 0; i < len(entropy); i++ {
+		x ^= uint64(entropy[i])
+		x *= 1099511628211
+	}
+	a.randMu.Lock()
+	a.randX ^= x
+	a.randMu.Unlock()
+}
+
+// isMobileRequest 根据 UA 客户端提示与 User-Agent 判断是否为手机端。
+func isMobileRequest(r *http.Request) bool {
+	if strings.TrimSpace(r.Header.Get("Sec-Ch-Ua-Mobile")) == "?1" {
+		return true
+	}
+	ua := strings.ToLower(r.Header.Get("User-Agent"))
+	for _, kw := range mobileUAKeywords {
+		if strings.Contains(ua, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+var mobileUAKeywords = []string{
+	"mobi", "iphone", "ipod", "windows phone", "iemobile",
+	"blackberry", "opera mini", "webos", "symbian",
+}
+
+// autoFolder 为 /api/auto 选择图库目录：电脑 → pc（横图），手机 → pe（竖图）。
+// 支持 ?device=pc|pe 强制指定。
+func autoFolder(r *http.Request) string {
+	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get("device"))) {
+	case "pc", "desktop":
+		return "pc"
+	case "pe", "mobile", "phone":
+		return "pe"
+	}
+	if isMobileRequest(r) {
+		return "pe"
+	}
+	return "pc"
 }
 
 // getCache 延迟初始化边缘缓存（Cache API 在请求上下文内访问最稳妥）。
@@ -324,7 +396,13 @@ func (a *app) handleRandom(w http.ResponseWriter, r *http.Request, folder string
 
 	specs := make([]listSpec, 0, 2)
 	if auto {
-		specs = append(specs, listSpec{"pc", "images"}, listSpec{"pe", "images"})
+		// 按访问设备自适应：电脑返回横图（pc），手机返回竖图（pe），
+		// 避免把两个图库合并随机后电脑端也随机到竖图。
+		name := "images"
+		if q.Get("type") == "young" {
+			name = "young"
+		}
+		specs = append(specs, listSpec{autoFolder(r), name})
 	} else {
 		name := "images"
 		if q.Get("type") == "young" {
@@ -364,6 +442,7 @@ func (a *app) handleRandom(w http.ResponseWriter, r *http.Request, folder string
 		return
 	}
 
+	a.seedFromRequest(r)
 	picked := lines[a.randInt(len(lines))]
 	target := a.acceleratedURL(r, cfg, picked)
 	listCache := strings.Join(meta, ", ")
@@ -432,7 +511,7 @@ func (a *app) handleInfo(w http.ResponseWriter, r *http.Request) {
 		"endpoints": map[string]any{
 			"pc":    []string{"/api/pc", "/api/pc?type=young", "/api/pc?json=1"},
 			"pe":    []string{"/api/pe", "/api/pe?type=young", "/api/pe?json=1"},
-			"auto":  []string{"/api/auto", "/api/auto?json=1"},
+			"auto":  []string{"/api/auto", "/api/auto?json=1", "/api/auto?device=pc", "/api/auto?device=pe"},
 			"list":  "/api/list",
 			"image": "/uploads/<id>.<ext>",
 		},

@@ -152,8 +152,14 @@ func newTestApp(origin string, env map[string]string) *app {
 		store:   newStore(),
 		now:     time.Now,
 		cacheFn: newEdgeCache,
+		randX:   randomSeed(),
 	}
 }
+
+const (
+	testDesktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	testMobileUA  = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+)
 
 func doReq(a *app, method, target string, headers map[string]string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, target, nil)
@@ -245,11 +251,10 @@ func TestRandomEndpoints(t *testing.T) {
 		testBase + "/uploads/1.jpg":  true,
 		testBase + "/uploads/2.png":  true,
 		testBase + "/uploads/3.webp": true,
-		testBase + "/uploads/20.jpg": true,
-		testBase + "/uploads/21.png": true,
 	}
+	desktopHeaders := map[string]string{"User-Agent": testDesktopUA}
 	for i := 0; i < 10; i++ {
-		rec := doReq(a, "GET", testBase+"/api/auto?json=1", nil)
+		rec := doReq(a, "GET", testBase+"/api/auto?json=1", desktopHeaders)
 		var out struct {
 			URL string `json:"url"`
 		}
@@ -257,8 +262,92 @@ func TestRandomEndpoints(t *testing.T) {
 			t.Fatalf("auto json decode: %v", err)
 		}
 		if !autoOK[out.URL] {
-			t.Fatalf("unexpected auto url %q", out.URL)
+			t.Fatalf("desktop auto returned non-pc url %q", out.URL)
 		}
+	}
+}
+
+// TestAutoDeviceSelection 验证 /api/auto 按设备选库：电脑横图、手机竖图，且支持强制覆盖。
+func TestAutoDeviceSelection(t *testing.T) {
+	m := newMockOrigin(t)
+	a := newTestApp(m.URL(), nil)
+
+	pcOK := map[string]bool{
+		testBase + "/uploads/1.jpg":  true,
+		testBase + "/uploads/2.png":  true,
+		testBase + "/uploads/3.webp": true,
+	}
+	peOK := map[string]bool{
+		testBase + "/uploads/20.jpg": true,
+		testBase + "/uploads/21.png": true,
+	}
+	decodeURL := func(rec *httptest.ResponseRecorder) string {
+		t.Helper()
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %q", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			URL string `json:"url"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("json decode: %v", err)
+		}
+		return out.URL
+	}
+
+	desktop := map[string]string{"User-Agent": testDesktopUA, "CF-Ray": "auto-desktop"}
+	mobile := map[string]string{"User-Agent": testMobileUA, "CF-Ray": "auto-mobile"}
+	for i := 0; i < 10; i++ {
+		if u := decodeURL(doReq(a, "GET", testBase+"/api/auto?json=1", desktop)); !pcOK[u] {
+			t.Fatalf("desktop auto returned %q, want pc image", u)
+		}
+		if u := decodeURL(doReq(a, "GET", testBase+"/api/auto?json=1", mobile)); !peOK[u] {
+			t.Fatalf("mobile auto returned %q, want pe image", u)
+		}
+	}
+
+	// 客户端提示优先：Sec-CH-UA-Mobile: ?1 视为手机端
+	chMobile := map[string]string{"User-Agent": testDesktopUA, "Sec-Ch-Ua-Mobile": "?1"}
+	if u := decodeURL(doReq(a, "GET", testBase+"/api/auto?json=1", chMobile)); !peOK[u] {
+		t.Fatalf("Sec-CH-UA-Mobile auto returned %q, want pe image", u)
+	}
+
+	// 查询参数强制指定设备
+	if u := decodeURL(doReq(a, "GET", testBase+"/api/auto?device=pe&json=1", desktop)); !peOK[u] {
+		t.Fatalf("auto?device=pe returned %q, want pe image", u)
+	}
+	if u := decodeURL(doReq(a, "GET", testBase+"/api/auto?device=pc&json=1", mobile)); !pcOK[u] {
+		t.Fatalf("auto?device=pc returned %q, want pc image", u)
+	}
+
+	// type=young 在 auto 下同样生效
+	if u := decodeURL(doReq(a, "GET", testBase+"/api/auto?type=young&json=1", desktop)); u != testBase+"/uploads/10.jpg" {
+		t.Fatalf("auto?type=young returned %q, want pc young image", u)
+	}
+}
+
+// TestFreshInstanceRandomness 模拟 Workers 每请求新建 Wasm 实例，
+// 验证不会因为随机种子重置而一直返回同一张图片。
+func TestFreshInstanceRandomness(t *testing.T) {
+	m := newMockOrigin(t)
+	seen := make(map[string]bool)
+	for i := 0; i < 12; i++ {
+		a := newTestApp(m.URL(), nil) // 每次新建 app，等价于 Workers 每请求新实例
+		headers := map[string]string{
+			"User-Agent": testDesktopUA,
+			"CF-Ray":     fmt.Sprintf("ray-%d-singapore", i),
+		}
+		rec := doReq(a, "GET", testBase+"/api/pc?json=1", headers)
+		var out struct {
+			URL string `json:"url"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("json decode: %v", err)
+		}
+		seen[out.URL] = true
+	}
+	if len(seen) < 2 {
+		t.Fatalf("fresh instances returned the same image every time: %v", seen)
 	}
 }
 
