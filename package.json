@@ -1,0 +1,17 @@
+{
+  "name": "animepic-api-workers",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AnimePic API on Cloudflare Workers (Go / WebAssembly)",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev",
+    "start": "wrangler dev",
+    "test": "go test ./...",
+    "build:go": "USE_TINYGO=0 node scripts/build.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.176.0"
+  }
+}

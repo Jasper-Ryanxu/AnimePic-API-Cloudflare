@@ -1,0 +1,15 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "animepic-api-workers",
+  "main": "./build/worker.mjs",
+  "compatibility_date": "2026-12-19",
+  "build": {
+    "command": "npm run build"
+  },
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    "ORIGIN_BASE": "https://image.oak-ms.top"
+  }
+}
